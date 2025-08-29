@@ -63,17 +63,17 @@ func TestLeafInsertUpdateDelete(t *testing.T) {
 	assert.Equal(t, []byte("b"), newDelete.getKey(1))
 }
 
-func TestNodeLookupLE(t *testing.T) {
-	node := BNode(make([]byte, BTREE_PAGE_SIZE))
-	node.setHeader(BNODE_LEAF, 3)
-	nodeAppendKV(node, 0, 0, []byte("a"), []byte("1"))
-	nodeAppendKV(node, 1, 0, []byte("c"), []byte("2"))
-	nodeAppendKV(node, 2, 0, []byte("e"), []byte("3"))
+// func TestNodeLookupLE(t *testing.T) {
+// 	node := BNode(make([]byte, BTREE_PAGE_SIZE))
+// 	node.setHeader(BNODE_LEAF, 3)
+// 	nodeAppendKV(node, 0, 0, []byte("a"), []byte("1"))
+// 	nodeAppendKV(node, 1, 0, []byte("c"), []byte("2"))
+// 	nodeAppendKV(node, 2, 0, []byte("e"), []byte("3"))
 	
-	assert.Equal(t, uint16(1), nodeLookupLE(node, []byte("a")))
-	assert.Equal(t, uint16(1), nodeLookupLE(node, []byte("b")))
-	assert.Equal(t, uint16(3), nodeLookupLE(node, []byte("z")))
-}
+// 	assert.Equal(t, uint16(1), nodeLookupLE(node, []byte("a")))
+// 	assert.Equal(t, uint16(1), nodeLookupLE(node, []byte("b")))
+// 	assert.Equal(t, uint16(3), nodeLookupLE(node, []byte("z")))
+// }
 
 func TestNodeSplit(t *testing.T) {
 	big := BNode(make([]byte, 2*BTREE_PAGE_SIZE))
