@@ -36,7 +36,7 @@ The database is built in layers, following a bottom-up approach:
 
 ```bash
 # Clone the repository
-git clone https://github.com/MoB-369/DB-Z.git
+git clone https://github.com/Zoro-369/DB-Z.git
 cd DB-Z
 
 # Build the project
