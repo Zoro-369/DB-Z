@@ -1,0 +1,1790 @@
+00. Introduction
+Master fundamentals by building your own DB
+What to learn?
+Complex systems like databases are built on a few simple principles.
+
+Atomicity & durability. A DB is more than just files!
+Persist data with fsync.
+Crash recovery.
+KV store based on B-tree.
+Disk-based data structures.
+Space management with a free list.
+Relational DB on top of KV.
+How tables and indexes are mapped to low-level B-trees.
+SQL-like query language; parser & interpreter.
+Concurrency control for transactions.
+Code a database in 3000 LoC, incrementally
+It’s amazing that an interesting topic can be captured in 3000 LoC, which is orders of magnitude smaller than any real DB, while retaining the essentials. So anyone can try this in their spare time.
+
+LoC	Step
+366	B+tree data structure.
+601	Append-only KV.
+731	Practical KV with a free list.
+1107	Tables on KV.
+1294	Range queries.
+1438	Secondary indexes.
+1461	Transactional interfaces.
+1702	Concurrency control.
+2795	SQL-like query language.
+Learn by doing: principles instead of jargon
+Feymann once said, “what I can’t build, I don’t understand”. So can you build a database by reading about databases? Unfortunately, the database literature is full of confusing, overloaded jargon with no consistent meaning. So it’s important to learn by doing.
+
+While there is a lot to learn, the core of a DB concists of just a few principles.
+
+Topic 1: durability and atomicity
+What is a database?
+In marketing, anything can be called a “database”, including spreadsheets, cache servers, etc. We’re only interested in what is traditionally called a database, namely MySQL, Postgres, SQLite, etc. What do they have in common?
+
+They can persist data to disk.
+They are disk-based, can work with larger-than-memory data.
+They are implemented from scratch, not as wrappers over other databases.
+There are only a few mature code bases that meet these criteria, and they are all quite large. For example, the SQLite3 source is measured in megabytes, compressed. A real DB is not the best place to learn the principles. Instead, we’ll code a DB from scratch in 3000 lines.
+
+A DB is more than just a data format
+Persisting data to disk (durability) is the #1 criterion of a traditional DB. This is why mobile phones use SQLite, a file-based DB. But why not just use files if the database is just a file anyway? Because “persisting” has some concrete requirements: At some point, the data added to the DB is guaranteed to persist even if the machine crashes (by power loss or whatever).
+
+There are 2 requirements: to survive crashes; to confirm the state of durability. Considering that most databases run on filesystems, a filesystem must also meet these requirements. So filesystems are somewhat similar to databases. However, the big difference is that typical filesystem use (writing to files) has no durability guarantee, resulting in data loss or corruption after a power loss, while typical database use guarantees durability.
+
+Making files durable means implementing half a database, which we’ll learn.
+
+The `fsync` syscall
+fsync is the filesystem operation that makes all previously written data durable. It’s used to request and confirm durability; a DB will only return success to the client after fsync. But what if the DB crashes before or during fsync? The most recent data may be lost, but it should not be half lost, half persisted. This all or nothing is called atomicity.
+
+A database must recover from a crash to a reasonable state, which is harder than using fsync.
+
+Topic 2: indexing data structures
+Control latency and cost with data structures
+A DB turns a query into a result without the user knowing how. But the result is not the only concern, latency and cost (memory, IO, computation) are also relevant, hence the distinction between analytical (OLAP) and transactional (OLTP).
+
+OLAP can involve large amounts of data, with aggregations and joins. Indexing can be limited or non-existent. They are mostly column-based data stores. Used to execute ad hoc, offline, “analytical” queries that are not sensitive to latency.
+OLTP touches small amounts of data using indexes. Low latency and cost. Based on either B+tree or LSM-tree data structures. Used to execute preprogrammed, user-facing queries that require immediate results.
+The word “transactional” is not about DB transactions, it’s just jargon.
+
+The 3 traditional DBs (MySQL, Postgres, SQLite) are all OLTP, OLTP DBs can also do some OLAP if the data is small. But it’s more effective to use separate DBs for different use cases. So some of the newer DBs are OLAP-only, such as ClickHouse, DuckDB, and all “big data” DBs.
+
+OLAP and OLTP are different paths of database, we’ll pick OLTP and ignore OLAP, so indexing data structures is critical, while joins and aggregations are irrelevant.
+
+In-memory data structures vs. on-disk data structures
+There are extra challenges when putting an indexing data structure on disk. The 1st is which data structure to use. RAM and disk have different characteristics, especially latency. Even with the best SSDs, latency is 3 orders of magnitude greater than RAM. Studying these characteristics leads to just 2 data structures: B+tree and LSM-tree. So databases are much limited in data structures.
+
+Medium	Latency
+RAM	50~100 ns
+SSD	50000~100000 ns
+HDD	5000000~10000000 ns
+The 2nd challenge is persisting data to disk. A database is just a data structure on disk. So data structure is a prerequisite. (See my book “Build Your Own Redis” to practice data structures). You can learn data structures from textbooks, but the missing part is putting them on disk and updating them incrementally while maintaining atomicity and durability.
+
+The 3rd challenge is concurrency. For in-memory data, it’s usually OK to serialize the data structure access with a single mutex. For disk-based data, the IO latency makes this impractical and requires more advanced concurrency control.
+
+Topic 3: Relational DB on KV
+Two layers of DB interfaces
+SQL is almost a synonym for database. But SQL is just a user interface, it’s not fundamental to a DB. What’s important is the functionalities underneath.
+
+Another much simpler interface is key-value (KV). You can get, set, and delete a single key, and most importantly, list a range of keys in sorted order. KV is simpler than SQL because it’s one layer lower. Relational DBs are built on top of KV-like interfaces called storage engines.
+
+type KV interface {
+   // get, set, del
+   Get(key []byte) (val []byte, ok bool)
+   Set(key []byte, val []byte)
+   Del(key []byte)
+   // range query
+   FindGreaterThan(key []byte) Iterator
+   // ...
+}
+type Iterator interface {
+   HasNext() bool
+   Next() (key []byte, val []byte)
+}
+The first half of the book is a KV on which the second half is based.
+
+Query languages: parsers and interpreters
+The last step is easy, despite the larger LoC. Both the parser and the interpreter are coded with nothing but recursion! The lesson can be applied to almost any computer language, or to creating your own programming language or DSL (See my book “From Source Code To Machine Code” for more challenges).
+
+01. From Files To Databases
+Let’s start with a seemingly simple problem: save data in a file and try to make it atomic and durable, i.e., resistant to crashes.
+
+1.1 Updating files in-place
+The typical way to save and overwrite a file is like this:
+
+func SaveData1(path string, data []byte) error {
+    fp, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0664)
+    if err != nil {
+        return err
+    }
+    defer fp.Close()
+
+    _, err = fp.Write(data)
+    if err != nil {
+        return err
+    }
+    return fp.Sync() // fsync
+}
+This is how to use a filesystem as a KV, with the file name as the “key” and the file data as the “value”. The O_CREATE flag creates the file if it doesn’t exist, and the O_TRUNC flag discards the previous data if the file exists.
+
+fsync is the syscall that requests and confirms that the file data is really written. This is required because there may be many levels of buffering: the OS page cache; the on-device RAM. After a successful fsync, the data is considered permanent on the final medium. The Golang Sync() just calls fsync.
+
+This method will fail the atomicity and durability requirements.
+
+Truncating a file means it’s possible to end up with an empty file.
+Not truncating means it’s possible to end up with a half written file.
+This is the problem of updating data in-place.
+
+1.2 Atomic renaming
+Replacing data atomically by renaming files
+To avoid updating data in-place, we need to write a new chunk of data and switch to it atomically. The “switch” operation is just rename() in the filesystem, it’s specifically designed to make atomic files possible.
+
+┌───🬼  create   ┌───🬼   ┌───🬼  rename   ┌───🬼
+ 1 │ ────────→  1 │ +  2 │ ────────→  2 │
+└───┘           └───┘   └───┘           └───┘
+ old             old     temp            new
+func SaveData2(path string, data []byte) error {
+    tmp := fmt.Sprintf("%s.tmp.%d", path, randomInt())
+    fp, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0664)
+    if err != nil {
+        return err
+    }
+    defer func() { // 4. discard the temporary file if it still exists
+        fp.Close() // not expected to fail
+        if err != nil {
+            os.Remove(tmp)
+        }
+    }()
+
+    if _, err = fp.Write(data); err != nil { // 1. save to the temporary file
+        return err
+    }
+    if err = fp.Sync(); err != nil { // 2. fsync
+        return err
+    }
+    err = os.Rename(tmp, path) // 3. replace the target
+    return err
+}
+Types of atomicity
+“Atomicity” means different things in different contexts. There are at least 2 kinds atomicity:
+
+Power-loss atomic: Will a reader observe a bad state after a crash?
+Readers-writer atomic: Will a reader observe a bad state with a concurrent writer?
+SaveData1 fails both atomicities; a reader can observe an empty file with or without a crash.
+
+SaveData2 is readers-writer atomic, but NOT power-loss atomic. This is surprising, explained later.
+
+Why does renaming work?
+Filesystems keep a mapping from file names to file data, so replacing a file by renaming simply points the file name to the new data without touching the old data. This mapping is just a “directory”. The mapping is many-to-one, multiple names can reference the same file, even from different directories, this is the concept of “hard link”. A file with 0 references is automatically deleted.
+
+The atomicity and durability of rename() depends on directory updates. But unfortunately, updating a directory is only readers-writer atomic, it’s not power-loss atomic or durable. So SaveData2 is still incorrect.
+
+`fsync` gochas
+Both creating a file and renaming a file update the containing directory. So there must be a way to make directories durable, thus fsync can also be called on directories. To do so, you need to obtain a handle (file descriptor) of the directory. Fixing SaveData2 is an exercise for the reader.
+
+Another issue with fsync is error handling. If fsync fails, the DB update fails, but what if you read the file afterwards? You may get the new data even if fsync failed (because of the OS page cache)! This behavior is filesystem dependent.
+
+1.3 Append-only logs
+The file overwriting problem shows the problem of in-place updates and fsync gotchas. However, it’s nowhere close to databases. Because we don’t know how to update data incrementally.
+
+Incremental updates with logs
+A log can be used for incremental updates; it stores an ordered list of descriptions of each update. The entire state can be reconstructed by interpreting each log entry. For example, a log for KV updates:
+
+     0         1         2        3
+| set a=1 | set b=2 | set a=3 | del b |
+The final state is a=3.
+
+Atomic log updates with checksums
+Let’s ignore the problem of discarding old log entries and assume that the log can only grow. This is called an “append-only” log, in-place updates are avoided, the next problem is to make the “append” atomic.
+
+Each log append is made durable with fsync. But if the DB crashed between append and fsync, the last entry may be half written. Corrupted log entries are inevitable, the solution is to detect the corrupted last entry and ignore it when recovering from a crash.
+
+The detection is done by adding a checksum to each log entry. A log entry can start with a fixed-size header containing the entry size and the checksum. The DB checks the last log entry on startup, if the size or checksum is wrong, it simply ignores it.
+
+Checksums may have other use cases, such as detecting silent data corruption, but silent data corruption is NOT a database concern, the checksums in logs are only intended to detect incomplete writes (torn writes in DB jargon).
+
+Log as a database component
+A log is still not a database; it must be combined with the indexing data structure. Log entries are merged with the data structure when the log gets too large. This solves the forever growth problem. The remaining problem is how to atomically update the main data structure. Logs can be part of the solution, which we’ll learn about later.
+
+Logs also have other uses in databases that we won’t discuss now. Most databases use a log, MySQL even uses 2 logs. However, databases are possible without logs, as we’ll learn.
+
+1.4 Summary of database challenges
+What we have learned:
+
+Problems with in-place updates.
+Avoid in-place updates by renaming files.
+Avoid in-place updates with logs.
+Append-only logs.
+Incremental updates.
+Not a full solution; no indexing and space reuse.
+fsync usage.
+Both file data and directory need fsync.
+What remains a question:
+
+Indexing data structures.
+Combining a log with an indexing data structure.
+Concurrency.
+
+02. Indexing Data Structures
+2.1 Types of queries
+Before discussing the DB challenges in detail, we need to choose a data structure, because the data structure dictates what kinds of queries are supported. SQL appears to support arbitrary queries. However, only a small subset of queries can benefit from data structures, that’s why the book focuses on OLTP. Real-world OLTP queries fall into 1 of the 3 types:
+
+Scan the whole data set without an index if the table is small.
+Point query: Query the index by a single key.
+Range query: Query a range of keys in sort order.
+Making non-indexed scans fast is an OLAP concern, so we’ll ignore it and consider point and range queries. Range queries require the data structure to keep the keys in sort order, the data structure supports 2 operations:
+
+Seek: Find the starting key of the range.
+Iterate: Visit the previous/next key in sort order.
+Point queries are just “seek” without “iterate”. So a sorting data structure is all we need.
+
+2.2 Hashtables
+Hashtables are viable if you only consider point queries (get, set, del), so we will not bother with them because of the lack of ordering.
+
+However, coding a hashtable, even an in-memory one, is still a valuable exercise. It’s far easier than the B-tree we’ll code later, though some challenges remain:
+
+How to grow a hashtable? Keys must be moved to a larger hashtable when the load factor is too high. Moving everything at once is prohibitively O(N). Rehashing must be done progressively, even for in-memory apps like Redis.
+Other things mentioned before: in-place updates, space reuse, and etc.
+2.3 Sorted arrays
+Ruling out hashtables, let’s start with the simplest sorting data structure: the sorted array. You can binary search on it in O(log N). For variable-length data such as strings (KV), use an array of pointers (offsets) to do binary searches.
+
+Updating a sorted array is O(N), either in-place or not. So it’s not practical, but it can be extended to other updatable data structures.
+
+One way to reduce the update cost is to divide the array into several non-overlapping arrays (nested sorted arrays). This leads to B+tree (multi-level n-ary tree), with the extra challenge of maintaining these small arrays (tree nodes).
+
+Another form of “updatable array” is the log-structured merge tree (LSM-tree). Updates are first buffered in a smaller array (or other sorting data structures), then merged into the main array when it becomes too large. The update cost is amortized by propagating smaller arrays into larger arrays.
+
+2.4 B-tree
+A B-tree is a balanced n-ary tree, comparable to balanced binary trees. Each node stores variable number of keys (and branches) up to n and n > 2.
+
+Reducing random access with shorter trees
+A disk can only perform a limited number of IOs per second (IOPS), which is the limiting factor for tree lookups. Each level of the tree is a disk read in a lookup, and n-ary trees are shorter than binary trees for the same number of keys (lognN vs. log2N), thus n-ary trees are used for fewer disk reads per lookup.
+
+So it seems that a large n is advantageous. But there are tradeoffs:
+
+Larger tree nodes are slower to update.
+Read latency increases for larger nodes.
+In practice, the node size are chosen as only a few OS pages.
+
+IO in the unit of pages
+While files are byte-addressable, the basic unit of disk IO is not bytes, but sectors, which are 512-byte contiguous blocks on old HDDs. However, this is not a concern for applications because regular file IOs do not interact directly with the disk. The OS caches/buffers disk reads/writes in the page cache, which consists of 4K-byte memory blocks called pages.
+
+In any way, there is a minimum unit of IO. DBs can also define their own unit of IO (also called a page), which can be larger than an OS page.
+
+The minimum IO unit implies that tree nodes should be allocated in multiples of the unit; a half used unit is half wasted IO. Another reason against small n!
+
+The B+tree variant
+In the context of databases, B-tree means a variant of B-tree called B+tree. In a B+tree, internal nodes do not store values, values exist only in leaf nodes. This leads to shorter tree because internal nodes have more space for branches.
+
+B+tree as an in-memory data structure also makes sense because the minimum IO unit between RAM and CPU caches is 64 bytes (cache line). The performance benefit is not as great as on disk because not much can fit in 64 bytes.
+
+Data structure space overhead
+Another reason why binary trees are impractical is the number of pointers; each key has at least 1 incoming pointer from the parent node, whereas in a B+tree, multiple keys in a leaf node share 1 incoming pointer.
+
+Keys in a leaf node can also be packed in a compact format or compressed to further reduce the space.
+
+2.5 Log-structured storage
+Update by merge: amortize cost
+The most common example of log-structured storage is log-structure merge tree (LSM-tree). Its main idea is neither log nor tree; it’s “merge” instead!
+
+Let’s start with 2 files: a small file holding the recent updates, and a large file holding the rest of the data. Updates go to the small file first, but it cannot grow forever; it will be merged into the large file when it reaches a threshold.
+
+writes => | new updates | => | accumulated data |
+               file 1               file 2
+Merging 2 sorted files results in a newer, larger file that replaces the old large file and shrinks the small file.
+
+Merging is O(N), but can be done concurrently with readers and writers.
+
+Reduce write amplification with multiple levels
+Buffering updates is better than rewriting the whole dataset every time. What if we extend this scheme to multiple levels?
+
+                 |level 1|
+                    ||
+                    \/
+           |------level 2------|
+                    ||
+                    \/
+|-----------------level 3-----------------|
+In the 2-level scheme, the large file is rewritten every time the small file reaches a threshold, the excess disk write is called write amplification, and it gets worse as the large file gets larger. If we use more levels, we can keep the 2nd level small by merging it into the 3rd level, similar to how we keep the 1st level small.
+
+Intuitively, levels grow exponentially, and the power of two growth (merging similarly sized levels) results in the least write amplification. But there is a trade-off between write amplification and the number of levels (query performance).
+
+LSM-tree indexes
+Each level contains indexing data structures, which could simply be a sorted array, since levels are never updated (except for the 1st level). But binary search is not much better than binary tree in terms of random access, so a sensible choice is to use B-tree inside a level, that’s the “tree” part of LSM-tree. Anyway, data structures are much simpler because of the lack of updates.
+
+To better understand the idea of “merge”, you can try to apply it to hashtables, a.k.a. log-structured hashtables.
+
+LSM-tree queries
+Keys can be in any levels, so to query an LSM-tree, the results from each level are combined (n-way merge for range queries).
+
+For point queries, Bloom filters can be used as an optimization to reduce the number of searched levels.
+
+Since levels are never updated, there can be old versions of keys in older levels, and deleted keys are marked with a special flag in newer levels (called tombstones). Thus, newer levels have priority in queries.
+
+The merge process naturally reclaims space from old or deleted keys. Thus, it’s also called compaction.
+
+Real-world LSM-tree: SSTable, MemTable and log
+These are jargons about LSM-tree implementation details. You don’t need to know them to build one from principles, but they do solve some real problems.
+
+Levels are split into multiple non-overlapping files called SSTables, rather than one large file, so that merging can be done gradually. This reduces the free space requirement when merging large levels, and the merging process is spread out over time.
+
+The 1st level is updated directly, a log becomes a viable choice because the 1st level is bounded in size. This is the “log” part of the LSM-tree, an example of combining a log with other indexing data structures.
+
+But even if the log is small, a proper indexing data structure is still needed. The log data is duplicated in an in-memory index called MemTable, which can be a B-tree, skiplist, or whatever. It’s a small, bounded amount of in-memory data, and has the added benefit of accelerating the read-the-recent-updates scenario.
+
+2.6 Summary of indexing data structures
+There are 2 options: B+tree and LSM-tree.
+
+LSM-tree solves many of the challenges from the last chapter, such as how to update disk-based data structures and reuse space. While these challenges remain for B+tree, which will be explored later.
+
+03. B-Tree & Crash Recovery
+3.1 B-tree as a balanced n-ary tree
+Height-balanced tree
+Many practical binary trees, such as the AVL tree or the RB tree, are called height-balanced trees, meaning that the height of the tree (from root to leaves) is limited to O(log N), so a lookup is O(log N).
+
+A B-tree is also height-balanced; the height is the same for all leaf nodes.
+
+Generalizing binary trees
+n-ary trees can be generalized from binary trees (and vice versa). An example is the 2-3-4 tree, which is a B-tree where each node can have either 2, 3, or 4 children. The 2-3-4 tree is equivalent to the RB tree. However, we won’t go into the details because they are not necessary for understanding B-trees.
+
+Visualizing a 2-level B+tree of a sorted sequence [1, 2, 3, 4, 6, 9, 11, 12].
+
+     [1,   4,   9]
+     /     |     \
+    v      v      v
+[1, 2, 3] [4, 6] [9, 11, 12]
+In a B+tree, only leaf nodes contain value, keys are duplicated in internal nodes to indicate the key range of the subtree. In this example, node [1, 4, 9] indicates that its 3 subtrees are within intervals [1, 4), [4, 9), and [9, +∞). However, only 2 keys are needed for 3 intervals, so the first key (1) can be omitted and the 3 intervals become (-∞, 4), [4, 9), and (9, +∞).
+
+3.2 B-tree as nest arrays
+Two-level nested arrays
+Without knowing the details of the RB tree or the 2-3-4 tree, the B-tree can be understood from sorted arrays.
+
+The problem with sorted arrays is the O(N) update. If we split the array into m smaller non-overlapping ones, the update becomes O(N/m). But we have to find out which small array to update/query first. So we need another sorted array of references to smaller arrays, that’s the internal nodes in a B+tree.
+
+[[1,2,3], [4,6], [9,11,12]]
+The lookup cost is still O(log N) with 2 binary searches. If we choose m as √N, update become O(√N), that’s as good as 2-level sorted arrays can be.
+
+Multiple levels of nested arrays
+O(√N) is unacceptable for databases, but if we add more levels by splitting arrays even more, the cost is further reduced.
+
+Let’s say we keep splitting levels until all arrays are no larger than a constant s, we end up with log (N/s) levels, and the lookup cost is O(log (N/s) + log (s)), which is still O(log N).
+
+For insertion and deletion, after finding the leaf node, updating the leaf node is constant O(s) most of the time. The remaining problem is to maintain the invariants that nodes are not larger than s and are not empty.
+
+3.3 Maintaining a B+tree
+3 invariants to preserve when updating a B+tree:
+
+Same height for all leaf nodes.
+Node size is bounded by a constant.
+Node is not empty.
+Growing a B-tree by splitting nodes
+The 2nd invariant is violated by inserting into a leaf node, which is restored by splitting the node into smaller ones.
+
+    parent              parent
+   /  |  \     =>      /  | |  \
+L1   L2   L6         L1  L3 L4  L6
+     *                   *  *
+After splitting a leaf node, its parent node gets a new branch, which may also exceed the size limit, so it may need to be split as well. Node splitting can propagate to the root node, increasing the height by 1.
+
+                        new_root
+                          / \
+    root                 N1 N2
+   /  |  \     =>      /  | |  \
+L1   L2   L6         L1  L3 L4  L6
+This preserves the 1st invariant, since all leaves gain height by 1 simultaneously.
+
+Shrinking a B-tree by merging nodes
+Deleting may result in empty nodes. The 3rd invariant is restored by merging empty nodes into a sibling node. Merging is the opposite of splitting. It can also propagate to the root node, so the tree height can decrease.
+
+When coding a B-tree, merging can be done earlier to reduce wasted space: you can merge a non-empty node when its size reaches a lower bound.
+
+3.4 B-Tree on disk
+You can already code an in-memory B-tree using these principles. But B-tree on disk requires extra considerations.
+
+Block-based allocation
+One missing detail is how to limit node size. For in-memory B+tree, you can limit the maximum number of keys in a node, the node size in bytes is not a concern, because you can allocate as many bytes as needed.
+
+For disk-based data structures, there are no malloc/free or garbage collectors to rely on; space allocation and reuse is entirely up to us.
+
+Space reuse can be done with a free list if all allocations are of the same size, which we’ll implement later. For now, all B-tree nodes are the same size.
+
+Copy-on-write B-tree for safe updates
+We’ve seen 3 crash-resistant ways to update disk data: renaming files, logs, LSM-trees. The lesson is not to destroy any old data during an update. This idea can be applied to trees: make a copy of the node and modify the copy instead.
+
+Insertion or deletion starts at a leaf node; after making a copy with the modification, its parent node must be updated to point to the new node, which is also done on its copy. The copying propagates to the root node, resulting in a new tree root.
+
+The original tree remains intact and is accessible from the old root.
+The new root, with the updated copies all the way to the leaf, shares all other nodes with the original tree.
+    d           d         D*
+   / \         / \       / \
+  b   e  ==>  b   e  +  B*  e
+ / \         / \       / \
+a   c       a   c     a   C*
+            original  updated
+This is a visualization of updating the leaf c. The copied nodes are in uppercase (D, B, C), while the shared subtrees are in lowercase (a, e).
+
+This is called a copy-on-write data structure. It’s also described as immutable, append-only (not literally), or persistent (not related to durability). Be aware that database jargon does not have consistent meanings.
+
+2 more problems remain for the copy-on-write B-tree:
+
+How to find the tree root, as it changes after each update? The crash safety problem is reduced to a single pointer update, which we’ll solve later.
+How to reuse nodes from old versions? That’s the job of a free list.
+Copy-on-write B-tree advantages
+One advantage of keeping old versions around is that we got snapshot isolation for free. A transaction starts with a version of the tree, and won’t see changes from other versions.
+
+And crash recovery is effortless; just use the last old version.
+
+Another one is that it fits the multi-reader-single-writer concurrency model, and readers do not block the writer. We’ll explore these later.
+
+Alternative: In-place update with double-write
+While crash recovery is obvious in copy-on-write data structures, they can be undesirable due to the high write amplification. Each update copies the whole path (O(log N)), while most in-place updates touch only 1 leaf node.
+
+It’s possible to do in-place updates with crash recovery without copy-on-write:
+
+Save a copy of the entire updated nodes somewhere. This is like copy-on-write, but without copying the parent node.
+fsync the saved copies. (Can respond to the client at this point.)
+Actually update the data structure in-place.
+fsync the updates.
+After a crash, the data structure may be half updated, but we don’t really know. What we do is blindly apply the saved copies, so that the data structure ends with the updated state, regardless of the current state.
+
+| a=1 b=2 |
+    ||  1. Save a copy of the entire updated nodes.
+    \/
+| a=1 b=2 |   +   | a=2 b=4 |
+   data           updated copy
+    ||  2. fsync the saved copies.
+    \/
+| a=1 b=2 |   +   | a=2 b=4 |
+   data           updated copy (fsync'ed)
+    ||  3. Update the data structure in-place. But we crashed here!
+    \/
+| ??????? |   +   | a=2 b=4 |
+   data (bad)     updated copy (good)
+    ||  Recovery: apply the saved copy.
+    \/
+| a=2 b=4 |   +   | a=2 b=4 |
+   data (new)     useless now
+The saved updated copies are called double-write in MySQL jargon. But what if the double-write is corrupted? It’s handled the same way as logs: checksum.
+
+If the checksum detects a bad double-write, ignore it. It’s before the 1st fsync, so the main data is in a good and old state.
+If the double-write is good, applying it will always yield good main data.
+Some DBs actually store the double-writes in logs, called physical logging. There are 2 kinds of logging: logical and physical. Logical logging describes high-level operations such as inserting a key, such operations can only be applied to the DB when it’s in a good state, so only physical logging (low-level disk page updates) is useful for recovery.
+
+The crash recovery principle
+Let’s compare double-write with copy-on-write:
+
+Double-write makes updates idempotent; the DB can retry the update by applying the saved copies since they are full nodes.
+Copy-on-write atomically switches everything to the new version.
+They are based on different ideas:
+
+Double-write ensures enough information to produce the new version.
+Copy-on-write ensures that the old version is preserved.
+What if we save the original nodes instead of the updated nodes with double-write? That’s the 3rd way to recover from corruption, and it recovers to the old version like copy-on-write. We can combine the 3 ways into 1 idea: there is enough information for either the old state or the new state at any point.
+
+Also, some copying is always required, so larger tree nodes are slower to update.
+
+We’ll use copy-on-write because it’s simpler, but you can deviate here.
+
+3.5 What we learned
+B+tree principles:
+
+n-ary tree, node size is limited by a constant.
+Same height for all leaves.
+Split and merge for insertion and deletion.
+Disk-based data structures:
+
+Copy-on-write data structures.
+Crash recovery with double-write.
+We can start coding now. 3 steps to create a persistent KV based on B+tree:
+
+Code the B+tree data structure.
+Move the B+tree to disk.
+Add a free list.
+
+04. B+Tree Node and Insertion
+Steps to code the B+tree data structure:
+
+Create a B+tree node representation.
+Insert and delete keys from a node.
+Split or merge nodes.
+Propagate splits and merges to parents.
+4.1 B+tree node
+What’s in a node?
+A B+tree node is a list of sorted keys with child pointers or values:
+
+// pseudo code
+type Node struct {
+    keys [][]byte
+    // one of the following
+    vals [][]byte   // for leaf nodes only
+    kids []*Node    // for internal nodes only
+}
+In a B+tree, only leaf nodes store value, and only internal nodes have children. But to keep things simple, we will use the same format for both node types.
+
+Fit a node into a page
+A node is split into smaller ones when it gets too big. But how do we define “too big”? For an in-memory B+tree, we can limit the number of keys in a node. But for a disk-based B+tree, the serialized node must fit into a fixed-size unit, called a page.
+
+func Encode(node *Node) []byte
+func Decode(page []byte) (*Node, error)
+Fixed-size pages make space allocation and reuse easier because all deleted nodes are interchangeable, which can be managed with a free list rather than reinventing malloc().
+
+But how do we know the serialized size? Let’s say the node is serialized via JSON, the size is only known after it is serialized, which means the node is serialized on every update just to see its size.
+
+To make the node size easily predictable, we can roll our own simpler node serialization format, like every other B+tree implementation.
+
+Design a node format
+Here is our node format. The 2nd row is the encoded field size in bytes.
+
+| type | nkeys |  pointers  |  offsets   | key-values | unused |
+|  2B  |   2B  | nkeys × 8B | nkeys × 2B |     ...    |        |
+The format starts with a 4-bytes header:
+
+type is the node type (leaf or internal).
+nkeys is the number of keys (and the number of child pointers).
+const (
+    BNODE_NODE = 1 // internal nodes with pointers
+    BNODE_LEAF = 2 // leaf nodes with values
+)
+Then an array of child pointers and the KV pairs follow. The format is the same for both leaf and internal nodes, so the pointer array is simply unused for leaf nodes.
+
+Each KV pair is prefixed by its size. For internal nodes, the value size is 0.
+
+| key_size | val_size | key | val |
+|    2B    |    2B    | ... | ... |
+The encoded KV pairs are concatenated. To find the nth KV pair, we have to read all previous pairs. This is avoided by storing the offset of each KV pair.
+
+For example, a leaf node {"k1":"hi", "k3":"hello"} is encoded as:
+
+| type | nkeys | pointers | offsets |            key-values           | unused |
+|   2  |   2   | nil nil  |  8 19   | 2 2 "k1" "hi"  2 5 "k3" "hello" |        |
+|  2B  |  2B   |   2×8B   |  2×2B   | 4B + 2B + 2B + 4B + 2B + 5B     |        |
+The offset of the first KV pair is always 0, so it’s not stored. To find the position of the n-th pair, use the offsets[n-1]. In this example, 8 is the offset of the 2nd pair, 19 is the offset past the end of the 2nd pair.
+
+A range is divided into subranges by keys
+Keys in an internal node indicate the range of each child. A root node’s range is [−∞, +∞). The range is divided recursively from the root to the leaves. To divide a range into n subranges, we need n − 1 keys. For example, node ["p", "q"] divides its range [a, z) into 3 subranges: [a, p), [p, q), [q, z).
+
+However, our format uses n keys instead. Each key represents the start of the subrange. For example, node ["p", "q"] divides its range [p, z) into 2 subranges: [p, q), [q, z).
+
+This makes the visualization easier and removes some edge cases, but the 1st key in an internal node is redundant, because the range start is inherited from the parent node.
+
+KV size limit
+We’ll set the node size to 4K, which is the typical OS page size. However, keys and values can be arbitrarily large, exceeding a single node. There should be a way to store large KVs outside of nodes, or to make the node size variable. This is solvable, but not fundamental. So we’ll just limit the KV size so that they always fit into a node.
+
+const BTREE_PAGE_SIZE = 4096
+const BTREE_MAX_KEY_SIZE = 1000
+const BTREE_MAX_VAL_SIZE = 3000
+
+func init() {
+    node1max := 4 + 1*8 + 1*2 + 4 + BTREE_MAX_KEY_SIZE + BTREE_MAX_VAL_SIZE
+    assert(node1max <= BTREE_PAGE_SIZE) // maximum KV
+}
+The key size limit also ensures that an internal node can at least host 2 keys.
+
+Page number
+An in-memory pointer is an integer address to the location of a byte. For disk data, a pointer can mean a file offset. Either way, it’s just an integer.
+
+In a disk-based B+tree, nodes are fixed-size pages, the entire file is an array of fixed-size pages. So a node pointer needs not to address bytes, but the index of pages, called the page number, which is the file offset divided by the page size.
+
+Summary of our B+tree node format
+We will implement the database as an array of fixed-size pages.
+Each page contains a serialized B+tree node.
+A B+tree leaf node is a list of sorted KV pairs.
+A B+tree internal node is a list of sorted key-pointer pairs.
+The node format is just an implementation detail. The B+tree will work as long as nodes contain the necessary information; you don’t have to follow exactly what we do.
+
+4.2 Decode the B+tree nodes
+Decode the node on the fly
+The format is simple, we can read data directly from it without deserializing it into a separate, in-memory only data type. So our node data type is a byte array.
+
+type BNode []byte // can be dumped to the disk
+We just need some helper functions to use it, a.k.a getters and setters.
+
+// getters
+func (node BNode) btype() uint16 {
+    return binary.LittleEndian.Uint16(node[0:2])
+}
+func (node BNode) nkeys() uint16 {
+    return binary.LittleEndian.Uint16(node[2:4])
+}
+Integers are encoded in little-endian, which is just a single memory load or store. This is not much different from using a struct.
+
+// setter
+func (node BNode) setHeader(btype uint16, nkeys uint16) {
+    binary.LittleEndian.PutUint16(node[0:2], btype)
+    binary.LittleEndian.PutUint16(node[2:4], nkeys)
+}
+Except that a struct can’t be variable-length, while a byte array can.
+
+// read and write the child pointers array
+func (node BNode) getPtr(idx uint16) uint64 {
+    assert(idx < node.nkeys())
+    pos := 4 + 8*idx
+    return binary.LittleEndian.Uint64(node[pos:])
+}
+func (node BNode) setPtr(idx uint16, val uint64) {
+    assert(idx < node.nkeys())
+    pos := 4 + 8*idx
+    binary.LittleEndian.PutUint64(node[pos:], val)
+}
+Read KV pairs
+The start offset of the n-th KV pairs is read from the offset array.
+
+// read the `offsets` array
+func (node BNode) getOffset(idx uint16) uint16 {
+    if idx == 0 {
+        return 0
+    }
+    pos := 4 + 8*node.nkeys() + 2*(idx-1)
+    return binary.LittleEndian.Uint16(node[pos:])
+}
+The offset is adjusted by the data before. So node[node.kvPos(0):] is where the encoded pairs starts.
+
+func (node BNode) kvPos(idx uint16) uint16 {
+    assert(idx <= node.nkeys())
+    return 4 + 8*node.nkeys() + 2*node.nkeys() + node.getOffset(idx)
+}
+Then the KV data is returned as a byte slice, after decoding their sizes.
+
+| key_size | val_size | key | val |
+|    2B    |    2B    | ... | ... |
+func (node BNode) getKey(idx uint16) []byte {
+    assert(idx < node.nkeys())
+    pos := node.kvPos(idx)
+    klen := binary.LittleEndian.Uint16(node[pos:])
+    return node[pos+4:][:klen]
+}
+func (node BNode) getVal(idx uint16) []byte {
+    assert(idx < node.nkeys())
+    pos := node.kvPos(idx)
+    klen := binary.LittleEndian.Uint16(node[pos+0:])
+    vlen := binary.LittleEndian.Uint16(node[pos+2:])
+    return node[pos+4+klen:][:vlen]
+}
+Using a node is just loading integers or returning sliced data. A slice is a reference, so the KV data can be passed around without copying.
+
+Summary of decoding the B+tree nodes
+btype(), nkeys(): Read the fixed-size header.
+setHeader(type, nkeys): Write the fixed-size header.
+getPtr(n), setPtr(n, ptr): Read and write the pointer array (for internal nodes).
+getOffset(n): Read the offsets array to locate the nth key in O(1).
+kvPos(n): Return the position of the nth key using getOffset().
+getKey(n): Get the nth key data as a slice.
+getVal(n): Get the nth value data as a slice (for leaf nodes).
+4.3 Create B+tree nodes
+Construct a B+tree node
+Now that we can read data from a node, the next step is to put data into a node. For example, we will create a leaf node {"k1":"hi", "k3":"hello"}:
+
+node := BNode(make([]byte, BTREE_PAGE_SIZE))
+node.setHeader(BNODE_LEAF, 2)
+//             ^type       ^ number of keys
+nodeAppendKV(node, 0, 0, []byte("k1"), []byte("hi"))
+//                 ^ 1st KV
+nodeAppendKV(node, 1, 0, []byte("k3"), []byte("hello"))
+//                 ^ 2nd KV
+Starting with an empty page, the first thing is to set the number of keys with setHeader(), because the variable-length arrays depend on it.
+
+Next, add KV pairs or pointers to the node.
+
+func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte)
+idx is the position of the item (a key, a value or a pointer).
+ptr is the nth child pointer, which is unused for leaf nodes.
+key and val is the KV pair. Use an empty value for internal nodes.
+nodeAppendKV assumes that keys are added in order. It uses the previous value of the offsets array to determine where the KV should be.
+
+func nodeAppendKV(new BNode, idx uint16, ptr uint64, key []byte, val []byte) {
+    // ptrs
+    new.setPtr(idx, ptr)
+    // KVs
+    pos := new.kvPos(idx)   // uses the offset value of the previous key
+    // 4-bytes KV sizes
+    binary.LittleEndian.PutUint16(new[pos+0:], uint16(len(key)))
+    binary.LittleEndian.PutUint16(new[pos+2:], uint16(len(val)))
+    // KV data
+    copy(new[pos+4:], key)
+    copy(new[pos+4+uint16(len(key)):], val)
+    // update the offset value for the next key
+    new.setOffset(idx+1, new.getOffset(idx)+4+uint16((len(key)+len(val))))
+}
+Copy-on-write nodes
+Copy-on-write means no inplace updates; updates create new nodes instead. Example 1, node {"k1":"hi", "k2":"a", "k3":"hello"} is updated with "k2":"b":
+
+new := BNode(make([]byte, BTREE_PAGE_SIZE))
+new.setHeader(BNODE_LEAF, 3)
+nodeAppendKV(new, 0, 0, old.getKey(0), old.getVal(0))
+nodeAppendKV(new, 1, 0, []byte("k2"), []byte("b"))
+nodeAppendKV(new, 2, 0, old.getKey(2), old.getVal(2))
+Example 2, remove "k2" from that node:
+
+new := BNode(make([]byte, BTREE_PAGE_SIZE))
+new.setHeader(BNODE_LEAF, 2)
+nodeAppendKV(new, 0, 0, old.getKey(0), old.getVal(0))
+nodeAppendKV(new, 1, 0, old.getKey(2), old.getVal(2))
+Example 3, insert "a":"b" into that node:
+
+new := BNode(make([]byte, 2*BTREE_PAGE_SIZE))   // larger
+new.setHeader(BNODE_LEAF, 4)
+nodeAppendKV(new, 0, 0, []byte("a"), []byte("b"))
+nodeAppendKV(new, 1, 0, old.getKey(0), old.getVal(0))
+nodeAppendKV(new, 2, 0, old.getKey(1), old.getVal(1))
+nodeAppendKV(new, 3, 0, old.getKey(2), old.getVal(2))
+After insert, the node may exceed the page size. That’s why the in-memory node is allocated with a larger size, so that it can temporarily exceed the page size before it is split.
+
+Calculate the node size
+The reason we create a serialization format is to easily predict the serialized size, which is the fixed-size header + arrays + encoded KVs.
+
+The size of the encoded KVs is the sum of each KV data size + the 4-byte encoded lengths. But there is a shortcut: The offsets array tells us the total size of the encoded KVs, so we don’t need to iterate through them.
+
+// node size in bytes
+func (node BNode) nbytes() uint16 {
+    return node.kvPos(node.nkeys()) // uses the offset value of the last key
+}
+Summary of creating B+tree nodes
+Nodes are immutable, we will only create new nodes from old nodes.
+To create a new node:
+Allocate a byte array.
+Set the number of keys with setHeader().
+Add each key in sort order with nodeAppendKV().
+nbytes() returns the number of bytes used by the node.
+4.4 Insert or update the leaf node
+Insert or update at a position
+Insert starts at a leaf node. To insert a new key at position idx:
+
+func leafInsert(
+    new BNode, old BNode, idx uint16, key []byte, val []byte,
+) {
+    new.setHeader(BNODE_LEAF, old.nkeys()+1)
+    nodeAppendRange(new, old, 0, 0, idx)    // copy the keys before `idx`
+    nodeAppendKV(new, idx, 0, key, val)     // the new key
+    nodeAppendRange(new, old, idx+1, idx, old.nkeys()-idx)  // keys from `idx`
+}
+nodeAppendRange() is just a loop for copying keys, values, and pointers:
+
+// copy multiple keys, values, and pointers into the position
+func nodeAppendRange(
+    new BNode, old BNode, dstNew uint16, srcOld uint16, n uint16,
+) {
+    for i := uint16(0); i < n; i++ {
+        dst, src := dstNew+i, srcOld+i
+        nodeAppendKV(new, dst,
+            old.getPtr(src), old.getKey(src), old.getVal(src))
+    }
+}
+If the key already exists, we should update the value instead:
+
+func leafUpdate(
+    new BNode, old BNode, idx uint16, key []byte, val []byte,
+) {
+    new.setHeader(BNODE_LEAF, old.nkeys())
+    nodeAppendRange(new, old, 0, 0, idx)
+    nodeAppendKV(new, idx, 0, key, val)
+    nodeAppendRange(new, old, idx+1, idx+1, old.nkeys()-(idx+1))
+}
+Find the insert position
+Keys are sorted, we must find the update position that keeps the sort order.
+
+// find the last postion that is less than or equal to the key
+func nodeLookupLE(node BNode, key []byte) uint16 {
+    nkeys := node.nkeys()
+    var i uint16
+    for i = 0; i < nkeys; i++ {
+        cmp := bytes.Compare(node.getKey(i), key)
+        if cmp == 0 {
+            return i
+        }
+        if cmp > 0 {
+            return i - 1
+        }
+    }
+    return i - 1
+}
+This can be a binary search instead of a linear search, since getKey(i) is O(1) with the offsets array.
+
+Insert or update after a key lookup
+Let’s combine a lookup with an update:
+
+idx := nodeLookupLE(node, key)  // node.getKey(idx) <= key
+if bytes.Equal(key, node.getKey(idx)) {
+    leafUpdate(new, node, idx, key, val)   // found, update it
+} else {
+    leafInsert(new, node, idx+1, key, val) // not found. insert
+}
+But what if all positions are greater than the key and idx is -1? We will make sure this doesn’t happen. Explained later.
+
+4.5 Split a node
+Split by balancing bytes
+For an in-memory B+tree, an oversized node can be split into 2 nodes, each with half of the keys. For a disk-based B+tree, half of the keys may not fit into a page due to uneven key sizes. However, we can use the half position as an initial guess, then move it left or right if the half is too large.
+
+// Split an oversized node into 2 nodes. The 2nd node always fits.
+func nodeSplit2(left BNode, right BNode, old BNode) {
+    assert(old.nkeys() >= 2)
+    // the initial guess
+    nleft := old.nkeys() / 2
+    // try to fit the left half
+    left_bytes := func() uint16 {
+        return 4 + 8*nleft + 2*nleft + old.getOffset(nleft)
+    }
+    for left_bytes() > BTREE_PAGE_SIZE {
+        nleft--
+    }
+    assert(nleft >= 1)
+    // try to fit the right half
+    right_bytes := func() uint16 {
+        return old.nbytes() - left_bytes() + 4
+    }
+    for right_bytes() > BTREE_PAGE_SIZE {
+        nleft++
+    }
+    assert(nleft < old.nkeys())
+    nright := old.nkeys() - nleft
+    // new nodes
+    left.setHeader(old.btype(), nleft)
+    right.setHeader(old.btype(), nright)
+    nodeAppendRange(left, old, 0, 0, nleft)
+    nodeAppendRange(right, old, 0, nleft, nright)
+    // NOTE: the left half may be still too big
+    assert(right.nbytes() <= BTREE_PAGE_SIZE)
+}
+Again, the offsets array helps to predict the node size.
+
+Split multiple times
+After splitting, the left half may still be too large, because while fitting the right half, the left half size grows. This can happen if there is a big key in the middle, requiring another split.
+
+[foo...|BIG|bar...] -> [foo...|BIG] + [bar...] -> [foo...] + [BIG] + [bar...]
+                         too big
+Our size limits allow a single KV to take up almost the entire page, which allows for the big-key-in-the-middle case.
+
+const BTREE_PAGE_SIZE = 4096
+const BTREE_MAX_KEY_SIZE = 1000
+const BTREE_MAX_VAL_SIZE = 3000
+So the result of a split is either 2 or 3 nodes:
+
+// split a node if it's too big. the results are 1~3 nodes.
+func nodeSplit3(old BNode) (uint16, [3]BNode) {
+    if old.nbytes() <= BTREE_PAGE_SIZE {
+        old = old[:BTREE_PAGE_SIZE]
+        return 1, [3]BNode{old} // not split
+    }
+    left := BNode(make([]byte, 2*BTREE_PAGE_SIZE)) // might be split later
+    right := BNode(make([]byte, BTREE_PAGE_SIZE))
+    nodeSplit2(left, right, old)
+    if left.nbytes() <= BTREE_PAGE_SIZE {
+        left = left[:BTREE_PAGE_SIZE]
+        return 2, [3]BNode{left, right} // 2 nodes
+    }
+    leftleft := BNode(make([]byte, BTREE_PAGE_SIZE))
+    middle := BNode(make([]byte, BTREE_PAGE_SIZE))
+    nodeSplit2(leftleft, middle, left)
+    assert(leftleft.nbytes() <= BTREE_PAGE_SIZE)
+    return 3, [3]BNode{leftleft, middle, right} // 3 nodes
+}
+The 3-node case can be eliminated by lowering the KV size limit.
+
+4.6 B+tree data structure
+Isolate disk IO from data structures
+A disk-based B+tree depends on disk IO to dereference pointers (page numbers). But we haven’t coded that yet. It’s isolated via callbacks, so the data structure can be tested alone.
+
+type BTree struct {
+    // root pointer (a nonzero page number)
+    root uint64
+    // callbacks for managing on-disk pages
+    get func(uint64) []byte // read data from a page number
+    new func([]byte) uint64 // allocate a new page number with data
+    del func(uint64)        // deallocate a page number
+}
+Disk IO can be simulated with these callbacks. So a disk-based B+tree can easily be used as an in-memory B+tree, while the reverse is not true.
+
+Tree insertion
+Tree insertion is a top-down recursion until reaching the leaf node.
+
+func treeInsert(tree *BTree, node BNode, key []byte, val []byte) BNode {
+    // The extra size allows it to exceed 1 page temporarily.
+    new := BNode(make([]byte, 2*BTREE_PAGE_SIZE))
+    // where to insert the key?
+    idx := nodeLookupLE(node, key) // node.getKey(idx) <= key
+    switch node.btype() {
+    case BNODE_LEAF: // leaf node
+        if bytes.Equal(key, node.getKey(idx)) {
+            leafUpdate(new, node, idx, key, val)   // found, update it
+        } else {
+            leafInsert(new, node, idx+1, key, val) // not found, insert
+        }
+    case BNODE_NODE: // internal node, walk into the child node
+        // ...
+    }
+    return new
+}
+The case of internal nodes is just insert into the subtree, split the new child node, then replace the link with the new nodes. Since nodes are copy-on-write, the child node is always replaced with new nodes, that’s why treeInsert() returns the updated node.
+
+    case BNODE_NODE:
+        // recursive insertion to the kid node
+        kptr := node.getPtr(idx)
+        knode := treeInsert(tree, tree.get(kptr), key, val)
+        // after insertion, split the result
+        nsplit, split := nodeSplit3(knode)
+        // deallocate the old kid node
+        tree.del(kptr)
+        // update the kid links
+        nodeReplaceKidN(tree, new, node, idx, split[:nsplit]...)
+Propagate splits into parents
+nodeReplaceKidN() is like leafUpdate(), but with multiple keys.
+
+// replace a link with multiple links
+func nodeReplaceKidN(
+    tree *BTree, new BNode, old BNode, idx uint16,
+    kids ...BNode,
+) {
+    inc := uint16(len(kids))
+    new.setHeader(BNODE_NODE, old.nkeys()+inc-1)
+    nodeAppendRange(new, old, 0, 0, idx)
+    for i, node := range kids {
+        nodeAppendKV(new, idx+uint16(i), tree.new(node), node.getKey(0), nil)
+    }
+    nodeAppendRange(new, old, idx+inc, idx+1, old.nkeys()-(idx+1))
+}
+After splitting a child node, the parent node grows in size, which may require another split. If the split is propagated to the root node, the tree height grows by 1.
+
+What’s next?
+The work is almost done. We just need to add these in the next chapter:
+
+Node merging and tree delete.
+A high-level KV interface.
+Fake page callbacks for tests.
+
+05. B+Tree Deletion and Testing
+5.1 High-level interfaces
+We’ll add the interfaces to use the B+tree as a KV.
+
+// insert a new key or update an existing key
+func (tree *BTree) Insert(key []byte, val []byte) error
+// delete a key and returns whether the key was there
+func (tree *BTree) Delete(key []byte) (bool, error)
+Most of the details are introduced with the tree insertion, so there’s not much more to learn from the deletion. Skip this chapter if you know the principle.
+
+Handle the root node
+There is some extra work in maintaining the root node for tree insertions.
+
+Create the root node if the tree is empty.
+Add a new root if the root node is split.
+func (tree *BTree) Insert(key []byte, val []byte) error {
+    // 1. check the length limit imposed by the node format
+    if err := checkLimit(key, val); err != nil {
+        return err // the only way for an update to fail
+    }
+    // 2. create the first node
+    if tree.root == 0 {
+        root := BNode(make([]byte, BTREE_PAGE_SIZE))
+        // later...
+        tree.root = tree.new(root)
+        return nil
+    }
+    // 3. insert the key
+    node := treeInsert(tree, tree.get(tree.root), key, val)
+    // 4. grow the tree if the root is split
+    nsplit, split := nodeSplit3(node)
+    tree.del(tree.root)
+    if nsplit > 1 {
+        root := BNode(make([]byte, BTREE_PAGE_SIZE))
+        // later ...
+        tree.root = tree.new(root)
+    } else {
+        tree.root = tree.new(split[0])
+    }
+    return nil
+}
+Sentinel value
+There is a trick when creating the first root: we inserted an empty key. This is called a sentinel value, it’s used to remove an edge case.
+
+    if tree.root == 0 {
+        root := BNode(make([]byte, BTREE_PAGE_SIZE))
+        root.setHeader(BNODE_LEAF, 2)
+        // a dummy key, this makes the tree cover the whole key space.
+        // thus a lookup can always find a containing node.
+        nodeAppendKV(root, 0, 0, nil, nil)
+        nodeAppendKV(root, 1, 0, key, val)
+        tree.root = tree.new(root)
+        return nil
+    }
+Examine the lookup function nodeLookupLE, you’ll see that it won’t work if the key is out of the node’s range. This is fixed by inserting an empty key, which is the lowest possible key by sort order, so that a lookup will always find a position.
+
+Grow the tree
+The new root points to the split nodes of the old root. This won’t happen often for the tree height is O(log N).
+
+    if nsplit > 1 { // the root was split, add a new level.
+        root := BNode(make([]byte, BTREE_PAGE_SIZE))
+        root.setHeader(BNODE_NODE, nsplit)
+        for i, knode := range split[:nsplit] {
+            ptr, key := tree.new(knode), knode.getKey(0)
+            nodeAppendKV(root, uint16(i), ptr, key, nil)
+        }
+    }
+5.2 Merge nodes
+Node update functions
+Since we’re copy-on-write, updating a node means copying data to a new node.
+
+// remove a key from a leaf node
+func leafDelete(new BNode, old BNode, idx uint16)
+// merge 2 nodes into 1
+func nodeMerge(new BNode, left BNode, right BNode)
+// replace 2 adjacent links with 1
+func nodeReplace2Kid(new BNode, old BNode, idx uint16, ptr uint64, key []byte)
+Merge conditions
+Deleting may result in empty nodes, which can be merged with a sibling if it has one. shouldMerge returns which sibling (left or right) to merge with.
+
+// should the updated kid be merged with a sibling?
+func shouldMerge(
+    tree *BTree, node BNode, idx uint16, updated BNode,
+) (int, BNode) {
+    if updated.nbytes() > BTREE_PAGE_SIZE/4 {
+        return 0, BNode{}
+    }
+    if idx > 0 {
+        sibling := BNode(tree.get(node.getPtr(idx - 1)))
+        merged := sibling.nbytes() + updated.nbytes() - HEADER
+        if merged <= BTREE_PAGE_SIZE {
+            return -1, sibling // left
+        }
+    }
+    if idx+1 < node.nkeys() {
+        sibling := BNode(tree.get(node.getPtr(idx + 1)))
+        merged := sibling.nbytes() + updated.nbytes() - HEADER
+        if merged <= BTREE_PAGE_SIZE {
+            return +1, sibling // right
+        }
+    }
+    return 0, BNode{}
+}
+Deleted keys mean unused space within nodes. In the worst case, a mostly empty tree can still retain a large number of nodes. We can improve this by triggering merges earlier — using 1/4 of a page as a threshold instead of the empty node, which is an arbitrary soft limit on the minimum node size.
+
+5.3 B+tree deletion
+This is similar to insertion, just replace splitting with merging.
+
+// delete a key from the tree
+func treeDelete(tree *BTree, node BNode, key []byte) BNode
+
+// delete a key from an internal node; part of the treeDelete()
+func nodeDelete(tree *BTree, node BNode, idx uint16, key []byte) BNode {
+    // recurse into the kid
+    kptr := node.getPtr(idx)
+    updated := treeDelete(tree, tree.get(kptr), key)
+    if len(updated) == 0 {
+        return BNode{} // not found
+    }
+    tree.del(kptr)
+    // check for merging
+    new := BNode(make([]byte, BTREE_PAGE_SIZE))
+    mergeDir, sibling := shouldMerge(tree, node, idx, updated)
+    switch {
+    case mergeDir < 0: // left
+        merged := BNode(make([]byte, BTREE_PAGE_SIZE))
+        nodeMerge(merged, sibling, updated)
+        tree.del(node.getPtr(idx - 1))
+        nodeReplace2Kid(new, node, idx-1, tree.new(merged), merged.getKey(0))
+    case mergeDir > 0: // right
+        merged := BNode(make([]byte, BTREE_PAGE_SIZE))
+        nodeMerge(merged, updated, sibling)
+        tree.del(node.getPtr(idx + 1))
+        nodeReplace2Kid(new, node, idx, tree.new(merged), merged.getKey(0))
+    case mergeDir == 0 && updated.nkeys() == 0:
+        assert(node.nkeys() == 1 && idx == 0) // 1 empty child but no sibling
+        new.setHeader(BNODE_NODE, 0)          // the parent becomes empty too
+    case mergeDir == 0 && updated.nkeys() > 0: // no merge
+        nodeReplaceKidN(tree, new, node, idx, updated)
+    }
+    return new
+}
+Even if a node becomes empty, it may not be merged if it has no siblings. In this case, the empty node is propagated to its parent and merged later.
+
+5.4 Test the B+tree
+The data structure only interacts with the rest of the DB via the 3 page management callbacks. To test the B+tree, we can simulate pages in memory.
+
+type C struct {
+    tree  BTree
+    ref   map[string]string // the reference data
+    pages map[uint64]BNode  // in-memory pages
+}
+
+func newC() *C {
+    pages := map[uint64]BNode{}
+    return &C{
+        tree: BTree{
+            get: func(ptr uint64) []byte {
+                node, ok := pages[ptr]
+                assert(ok)
+                return node
+            },
+            new: func(node []byte) uint64 {
+                assert(BNode(node).nbytes() <= BTREE_PAGE_SIZE)
+                ptr := uint64(uintptr(unsafe.Pointer(&node[0])))
+                assert(pages[ptr] == nil)
+                pages[ptr] = node
+                return ptr
+            },
+            del: func(ptr uint64) {
+                assert(pages[ptr] != nil)
+                delete(pages, ptr)
+            },
+        },
+        ref:   map[string]string{},
+        pages: pages,
+    }
+}
+C.pages is a map of allocated pages. It’s used to validate pointers and read pages. The pointers are actually in-memory pointers, and the B+tree code doesn’t care.
+
+To test the B+tree, we first need to update it under various scenarios and then verify the result. The verification is generic, there are 2 things to verify:
+
+The structure is valid.
+Keys are sorted.
+Node sizes are within limits.
+The data matches a reference. We used a map to capture each update.
+func (c *C) add(key string, val string) {
+    c.tree.Insert([]byte(key), []byte(val))
+    c.ref[key] = val // reference data
+}
+The test cases are left as an exercise. The next thing is B+tree on disk.
+
+06. Append-Only KV Store
+6.1 What we will do
+We’ll create a KV store with a copy-on-write B+tree backed by a file.
+
+type KV struct {
+    Path   string // file name
+    // internals
+    fd   int
+    tree BTree
+    // more ...
+}
+func (db *KV) Open() error // open or create
+
+func (db *KV) Get(key []byte) ([]byte, bool) {
+    return db.tree.Get(key)
+}
+func (db *KV) Set(key []byte, val []byte) error {
+    db.tree.Insert(key, val)
+    return updateFile(db)
+}
+func (db *KV) Del(key []byte) (bool, error) {
+    deleted := db.tree.Delete(key)
+    return deleted, updateFile(db)
+}
+The scope of this chapter is durability + atomicity:
+
+The file is append-only; space reuse is left to the next chapter.
+We will ignore concurrency and assume sequential access within 1 process.
+We’ll implement the 3 B+tree callbacks that deal with disk pages:
+
+type BTree struct {
+    root uint64
+    get func(uint64) []byte // read a page
+    new func([]byte) uint64 // append a page
+    del func(uint64)        // ignored in this chapter
+}
+6.2 Two-phase update
+Atomicity + durability
+As discussed in chapter 03, for a copy-on-write tree, the root pointer is updated atomically. Then fsync is used to request and confirm durability.
+
+The atomicity of the root pointer itself is insufficient; to make the whole tree atomic, new nodes must be persisted before the root pointer. And the write order is not the order in which the data is persisted, due to factors like caching. So another fsync is used to ensure the order.
+
+func updateFile(db *KV) error {
+    // 1. Write new nodes.
+    if err := writePages(db); err != nil {
+        return err
+    }
+    // 2. `fsync` to enforce the order between 1 and 3.
+    if err := syscall.Fsync(db.fd); err != nil {
+        return err
+    }
+    // 3. Update the root pointer atomically.
+    if err := updateRoot(db); err != nil {
+        return err
+    }
+    // 4. `fsync` to make everything persistent.
+    return syscall.Fsync(db.fd)
+}
+Alternative: durability with a log
+The alternative double-write scheme also has 2 fsync’ed phases:
+
+Write the updated pages with checksum.
+fsync to make the update persistent (for crash recovery).
+Update the data in-place (apply the double-writes).
+fsync for the order between 3 and 1 (reuse or delete the double-writes).
+A difference with copy-on-write is the order of the phases: the data is persistent after the 1st fsync; the DB can return success and do the rest in the background.
+
+The double-write is comparable to a log, which also needs only 1 fsync for an update. And it can be an actual log to buffer multiple updates, which improves performance. This is another example of logs in DBs, besides the LSM-tree.
+
+We won’t use a log as copy-on-write doesn’t need it. But a log still offers the benefits discussed above; it’s one of the reasons logs are ubiquitous in databases.
+
+Concurrency of in-memory data
+Atomicity for in-memory data (w.r.t. concurrency) can be achieved with a mutex (lock) or some atomic CPU instructions. There is a similar problem: memory reads/writes may not appear in order due to factors like out-of-order execution.
+
+For an in-memory copy-on-write tree, new nodes must be made visible to concurrent readers before the root pointer is updated. This is called a memory barrier and is analogous to fsync, although fsync is more than enforcing order.
+
+Synchronization primitives such as mutexes, or any OS syscalls, will enforce memory ordering in a portable way, so you don’t have to mess with CPU-specific atomics or barriers (which are inadequate for concurrency anyway).
+
+6.3 Database on a file
+The file layout
+Our DB is a single file divided into “pages”. Each page is a B+tree node, except for the 1st page; the 1st page contains the pointer to the latest root node and other auxiliary data, we call this the meta page.
+
+|     the_meta_page    | pages... | root_node | pages... | (end_of_file)
+| root_ptr | page_used |                ^                ^
+      |          |                      |                |
+      +----------|----------------------+                |
+                 |                                       |
+                 +---------------------------------------+
+New nodes are simply appended like a log, but we cannot use the file size to count the number of pages, because after a power loss the file size (metadata) may become inconsistent with the file data. This is filesystem dependent, we can avoid this by storing the number of pages in the meta page.
+
+`fsync` on directory when creating a file
+As mentioned in chapter 01, fsync must be used on the parent directory after a rename. This is also true when creating new files, because there are 2 things to be made persistent: the file data, and the directory that references the file.
+
+We’ll preemptively fsync after potentially creating a new file with O_CREATE. To fsync a directory, open the directory in O_RDONLY mode.
+
+func createFileSync(file string) (int, error) {
+    // obtain the directory fd
+    flags := os.O_RDONLY | syscall.O_DIRECTORY
+    dirfd, err := syscall.Open(path.Dir(file), flags, 0o644)
+    if err != nil {
+        return -1, fmt.Errorf("open directory: %w", err)
+    }
+    defer syscall.Close(dirfd)
+    // open or create the file
+    flags = os.O_RDWR | os.O_CREATE
+    fd, err := syscall.Openat(dirfd, path.Base(file), flags, 0o644)
+    if err != nil {
+        return -1, fmt.Errorf("open file: %w", err)
+    }
+    // fsync the directory
+    if err = syscall.Fsync(dirfd); err != nil {
+        _ = syscall.Close(fd)  // may leave an empty file
+        return -1, fmt.Errorf("fsync directory: %w", err)
+    }
+    return fd, nil
+}
+The directory fd can be used by openat to open the target file, which guarantees that the file is from the same directory we opened before, in case the directory path is replaced in between (race condition). This is only a minor concern. Moving a directory with a running DB in it is not a sane scenario.
+
+`mmap`, page cache and IO
+mmap is a way to read/write a file as if it’s an in-memory buffer. Disk IO is implicit and automatic with mmap.
+
+func Mmap(fd int, offset int64, length int, ...) (data []byte, err error)
+To understand mmap, let’s review some operating system basics. An OS page is the minimum unit for mapping between virtual address and physical address. However, the virtual address space of a process is not fully backed by physical memory all the time; part of the process memory can be swapped to disk, and when the process tries to access it:
+
+The CPU triggers a page fault, which hands control to the OS.
+The OS then …
+Reads the swapped data into physical memory.
+Remaps the virtual address to it.
+Hands control back to the process.
+The process resumes with the virtual address mapped to real RAM.
+mmap works in a similar way, the process gets an address range from mmap and when it touches a page in it, it page faults and the OS reads the data into a cache and remaps the page to the cache. That’s the automatic IO in a read-only scenario.
+
+The CPU also takes note (called a dirty bit) when the process modifies a page so the OS can write the page back to disk later. fsync is used to request and wait for the IO. This is writing data via mmap, it is not very different from write on Linux because write goes to the same page cache.
+
+You don’t have to use mmap at all, but it’s important to know the basics.
+
+6.4 Manage disk pages
+We’ll use mmap for these page management callbacks because it’s just convenient.
+
+func (db *KV) Open() error {
+    db.tree.get = db.pageRead   // read a page
+    db.tree.new = db.pageAppend // apppend a page
+    db.tree.del = func(uint64) {}
+    // ...
+}
+Invoke `mmap`
+A file-backed mmap can be either read-only, read-write, or copy-on-write. To create a read-only mmap, use the PROT_READ and MAP_SHARED flags.
+
+syscall.Mmap(fd, offset, size, syscall.PROT_READ, syscall.MAP_SHARED)
+The mapped range can be larger than the current file size, which is a fact that we can exploit because the file will grow.
+
+`mmap` a growing file
+mremap remaps a mapping to a larger range, it’s like realloc. That’s one way to deal with the growing file. However, the address may change, which can hinder concurrent readers in later chapters. Our solution is to add new mappings to cover the expanded file.
+
+type KV struct {
+    // ...
+    mmap struct {
+        total  int      // mmap size, can be larger than the file size
+        chunks [][]byte // multiple mmaps, can be non-continuous
+    }
+}
+
+// `BTree.get`, read a page.
+func (db *KV) pageRead(ptr uint64) []byte {
+    start := uint64(0)
+    for _, chunk := range db.mmap.chunks {
+        end := start + uint64(len(chunk))/BTREE_PAGE_SIZE
+        if ptr < end {
+            offset := BTREE_PAGE_SIZE * (ptr - start)
+            return chunk[offset : offset+BTREE_PAGE_SIZE]
+        }
+        start = end
+    }
+    panic("bad ptr")
+}
+Adding a new mapping each time the file is expanded results in lots of mappings, which is bad for performance because the OS has to keep track of them. This is avoided with exponential growth, since mmap can go beyond the file size.
+
+func extendMmap(db *KV, size int) error {
+    if size <= db.mmap.total {
+        return nil // enough range
+    }
+    alloc := max(db.mmap.total, 64<<20) // double the current address space
+    for db.mmap.total + alloc < size {
+        alloc *= 2 // still not enough?
+    }
+    chunk, err := syscall.Mmap(
+        db.fd, int64(db.mmap.total), alloc,
+        syscall.PROT_READ, syscall.MAP_SHARED, // read-only
+    )
+    if err != nil {
+        return fmt.Errorf("mmap: %w", err)
+    }
+    db.mmap.total += alloc
+    db.mmap.chunks = append(db.mmap.chunks, chunk)
+    return nil
+}
+You may wonder why not just create a very large mapping (say, 1TB) and forget about the growing file, since an unrealized virtual address costs nothing. This is OK for a toy DB in 64-bit systems.
+
+Capture page updates
+The BTree.new callback collects new pages from B+tree updates, and allocates the page number from the end of DB.
+
+type KV struct {
+    // ...
+    page struct {
+        flushed uint64   // database size in number of pages
+        temp    [][]byte // newly allocated pages
+    }
+}
+
+func (db *KV) pageAppend(node []byte) uint64 {
+    ptr := db.page.flushed + uint64(len(db.page.temp)) // just append
+    db.page.temp = append(db.page.temp, node)
+    return ptr
+}
+Which are written (appended) to the file after B+tree updates.
+
+func writePages(db *KV) error {
+    // extend the mmap if needed
+    size := (int(db.page.flushed) + len(db.page.temp)) * BTREE_PAGE_SIZE
+    if err := extendMmap(db, size); err != nil {
+        return err
+    }
+    // write data pages to the file
+    offset := int64(db.page.flushed * BTREE_PAGE_SIZE)
+    if _, err := unix.Pwritev(db.fd, db.page.temp, offset); err != nil {
+        return err
+    }
+    // discard in-memory data
+    db.page.flushed += uint64(len(db.page.temp))
+    db.page.temp = db.page.temp[:0]
+    return nil
+}
+pwritev is variant of write with an offset and multiple input buffers. We have to control the offset because we also need to write the meta page later. Multiple input buffers are combined by the kernel.
+
+6.5 The meta page
+Read the meta page
+We’ll also add some magic bytes to the meta page to identify the file type.
+
+const DB_SIG = "BuildYourOwnDB06" // not compatible between chapters
+
+// | sig | root_ptr | page_used |
+// | 16B |    8B    |     8B    |
+func saveMeta(db *KV) []byte {
+    var data [32]byte
+    copy(data[:16], []byte(DB_SIG))
+    binary.LittleEndian.PutUint64(data[16:], db.tree.root)
+    binary.LittleEndian.PutUint64(data[24:], db.page.flushed)
+    return data[:]
+}
+
+func loadMeta(db *KV, data []byte)
+The meta page is reserved if the file is empty.
+
+func readRoot(db *KV, fileSize int64) error {
+    if fileSize == 0 { // empty file
+        db.page.flushed = 1 // the meta page is initialized on the 1st write
+        return nil
+    }
+    // read the page
+    data := db.mmap.chunks[0]
+    loadMeta(db, data)
+    // verify the page
+    // ...
+    return nil
+}
+Update the meta page
+Writing a small amount of page-aligned data to a real disk, modifying only a single sector, is likely power-loss-atomic at the hardware level. Some real databases depend on this. That’s how we update the meta page too.
+
+// 3. Update the meta page. it must be atomic.
+func updateRoot(db *KV) error {
+    if _, err := syscall.Pwrite(db.fd, saveMeta(db), 0); err != nil {
+        return fmt.Errorf("write meta page: %w", err)
+    }
+    return nil
+}
+However, atomicity means different things at different levels, as you’ve seen with rename. write is not atomic w.r.t. concurrent readers at the system call level. This is likely how the page cache works.
+
+We’ll consider read/write atomicity when we add concurrent transations, but we have already seen a solution: In an LSM-tree, the 1st level is the only thing that is updated, and it’s duplicated as a MemTable, which moves the concurrency problem to memory. We can keep an in-memory copy of the meta page and synchronize it with a mutex, thus avoiding concurrent disk reads/writes.
+
+Even if the hardware is not atomic w.r.t. power loss. Atomicity is achievable with log + checksum. We could switch between 2 checksumed meta pages for each update, to ensure that one of them is good after a power loss. This is called double buffering, which is a rotating log with 2 entries.
+
+6.6 Error handling
+Scenarios after IO errors
+The bare minimum of error handling is to propagate errors with if err != nil. Next, consider the possibility of using the DB after an IO error (fsync or write).
+
+Read after a failed update? Should behave as if nothing happened.
+Update it again after a failure?
+If the error persists, it’s expected to fail again.
+If the error is temporary, can we recover from the previous error?
+Restart after the problem is resolved? See crash recovery in chapter 03.
+Revert to the previous version
+There is a survey on the handling of fsync failures. From which we can learn that the topic is filesystem dependent. If we read after an fsync failure, some filesystems return the failed data as the page cache doesn’t match the disk. So reading back failed writes is problematic.
+
+But since we’re copy-on-write, this is not a problem; we can revert to the old tree root to avoid the problematic data. The tree root is stored in the meta page, but we never read the meta page from disk after opening a DB, so we’ll just revert the in-memory root pointer.
+
+func (db *KV) Set(key []byte, val []byte) error {
+    meta := saveMeta(db) // save the in-memory state (tree root)
+    if err := db.tree.Insert(key, val); err != nil {
+        return err // length limit
+    }
+    return updateOrRevert(db, meta)
+}
+func updateOrRevert(db *KV, meta []byte) error {
+    // 2-phase update
+    err := updateFile(db)
+    // revert on error
+    if err != nil {
+        // the in-memory states can be reverted immediately to allow reads
+        loadMeta(db, meta)
+        // discard temporaries
+        db.page.temp = db.page.temp[:0]
+    }
+    return err
+}
+So after a write failure, it’s still possible to use the DB in read-only mode. Reads can also fail, but we’re using mmap, on a read error the process is just killed by SIGBUS. That’s one of the drawbacks of mmap.
+
+Recover from temporary write errors
+Some write errors are temporary, such as “no space left”. If an update fails and then the next succeeds, the end state is still good. The problem is the intermediate state: between the 2 updates, the content of the meta page on disk is unknown!
+
+If fsync fails on the meta page, the meta page on disk can be either the new or the old version, while the in-memory tree root is the old version. So the 2nd successful update will overwrite the data pages of the newer version, which can be left in a corrupted intermediate state if crashed.
+
+The solution is to rewrite the last known meta page on recovery.
+
+type KV struct {
+    // ...
+    failed bool // Did the last update fail?
+}
+
+func updateOrRevert(db *KV, meta []byte) error {
+    // ensure the on-disk meta page matches the in-memory one after an error
+    if db.failed {
+        // write and fsync the previous meta page
+        // ...
+        db.failed = false
+    }
+    err := updateFile(db)
+    if err != nil {
+        // the on-disk meta page is in an unknown state;
+        // mark it to be rewritten on later recovery.
+        db.failed = true
+        // ...
+    }
+    return err
+}
+We rely on filesystems to report errors correctly, but there is evidence that they don’t. So can the system as a whole handle errors is still doubtful.
+
+6.7 Summary of the append-only KV store
+File layout for a copy-on-write B+tree.
+Durability and atomicity with fsync.
+Error handling.
+B+tree on disk is a major step. We just have to add a free list to make it practical.
+
+07. Free List: Recyle & Reuse
+The last step of the KV store is to reuse deleted pages, which is also a problem for in-memory data structures.
+
+7.1 Memory management techniques
+What we will do
+Memory (space) management can be either manual or automatic. A garbage collector is automatic, it detects unused objects without any help from the programmer. The next problem is how to deal with (reuse) unused objects.
+
+We don’t need a GC, because in a tree data structure, detecting unused nodes is trivial, as we have already done with the BTree.del callback. What we’ll do is to reimplement those callbacks.
+
+List of unused objects
+One of the reasons that disk space is managed in pages of the same size is that they become interchangeable after they are deleted; the DB can reuse any of them when it needs a page. This is simpler than generic memory management routines such as malloc, which deal with arbitrary sizes.
+
+We need to store a list of unused pages, called a free list or object pool. For in-memory data, this can simply be an array of pointers, or a linked list embedded in objects.
+
+Embedded linked list
+The simplest scheme is to use an embedded (intrusive) linked list. The list pointer sits inside the object itself; it borrows space from the object, so no extra space is needed for the data structure.
+
+  head
+   ↓
+[ next | space... ] (unused object 1)
+   ↓
+[ next | space... ] (unused object 2)
+   ↓
+  ...
+However, this conflicts with copy-on-write, as it overwrites during an update.
+
+External list
+The other scheme is to store pointers to unused pages in an external data structure. The external data structure itself takes up space, which is a problem we’ll solve.
+
+Let’s say our free list is just a log of unused page numbers; adding items is just appending. The problem is how to remove items so that it doesn’t grow infinitely.
+
+7.2 Linked list on disk
+Free list requirements
+Let’s image the free list as a sequence of items, like a log. In a copy-on-write tree, each update requires new nodes and deletes old nodes, so the free list is both added to and removed from per update. If items are removed from the end, then the added items overwrite old data, requiring extra crash recovery mechanisms discussed in chapter 03.
+
+If items are removed from the beginning, how do you reclaim the space from the removed items? We’re back to the original problem.
+
+To solve the problem, the free list should also be page-based, so that it can manage itself. A page-based list is just a linked list, except that a page can hold multiple items, like a B+tree node. This is also called an unrolled linked list.
+
+In summary:
+
+Our free list is a standalone data structure: a linked list of pages.
+It will try to get a page from itself when it grows a new node.
+Removed list nodes are added to itself for reuse.
+Each page can contain multiple items (page numbers).
+Pages are updated in-place, but it’s still append-only within a page.
+Items are appended to the tail node and consumed from the head.
+It’s easier to make the tail node append-only this way.
+Free list disk layout
+Each node starts with a pointer to the next node. Items are appended next to it.
+
+// node format:
+// | next | pointers | unused |
+// |  8B  |   n*8B   |   ...  |
+type LNode []byte
+
+const FREE_LIST_HEADER = 8
+const FREE_LIST_CAP = (BTREE_PAGE_SIZE - FREE_LIST_HEADER) / 8
+
+// getters & setters
+func (node LNode) getNext() uint64
+func (node LNode) setNext(next uint64)
+func (node LNode) getPtr(idx int) uint64
+func (node LNode) setPtr(idx int, ptr uint64)
+We also store pointers to both the head node and the tail node in the meta page. The pointer to the tail node is needed for O(1) insertion.
+
+                     first_item
+                         ↓
+head_page -> [ next |    xxxxx ]
+                ↓
+             [ next | xxxxxxxx ]
+                ↓
+tail_page -> [ NULL | xxxx     ]
+                         ↑
+                     last_item
+Update free list nodes
+Without the free list, the meta page is the only page that is updated in-place, which is how copy-on-write made crash recovery easy. Now there are 2 more in-place page updates in list nodes: the next pointer and the appended items.
+
+Although list nodes are updated in-place, no data is overwritten within a page. So if an update is interrupted, the meta page still points to the same data; no extra crash recovery is needed. And unlike the meta page, atomicity is not required.
+
+Following this analysis, the embedded list can also work iff the next pointer is reserved in the B+tree node. Here you can deviate from the book. Although this doubles write amplification.
+
+7.3 Free list implementation
+Free list interface
+type KV struct {
+    Path   string
+    // internals
+    fd   int
+    tree BTree
+    free FreeList // added
+    // ...
+}
+FreeList is the extra data structure in KV.
+
+type FreeList struct {
+    // callbacks for managing on-disk pages
+    get func(uint64) []byte // read a page
+    new func([]byte) uint64 // append a new page
+    set func(uint64) []byte // update an existing page
+    // persisted data in the meta page
+    headPage uint64 // pointer to the list head node
+    headSeq  uint64 // monotonic sequence number to index into the list head
+    tailPage uint64
+    tailSeq  uint64
+    // in-memory states
+    maxSeq uint64 // saved `tailSeq` to prevent consuming newly added items
+}
+
+// get 1 item from the list head. return 0 on failure.
+func (fl *FreeList) PopHead() uint64
+// add 1 item to the tail
+func (fl *FreeList) PushTail(ptr uint64)
+Like BTree, page management is isolated via 3 callbacks:
+
+get reads a page; same as before,
+new appends a page; previously used for BTree.
+set returns a writable buffer to capture in-place updates.
+del is not there because the free list manages free pages itself.
+func (db *KV) Open() error {
+    // ...
+    // B+tree callbacks
+    db.tree.get = db.pageRead      // read a page
+    db.tree.new = db.pageAlloc     // (new) reuse from the free list or append
+    db.tree.del = db.free.PushTail // (new) freed pages go to the free list
+    // free list callbacks
+    db.free.get = db.pageRead      // read a page
+    db.free.new = db.pageAppend    // append a page
+    db.free.set = db.pageWrite     // (new) in-place updates
+    // ...
+}
+Free list data structure
+Since a node contains a variable number of items up to FREE_LIST_CAP, we need to know where the 1st item is in the head node (headSeq), and where the items end in the tail node (tailSeq).
+
+type FreeList struct {
+    // ...
+    // persisted data in the meta page
+    headPage uint64 // pointer to the list head node
+    headSeq  uint64 // monotonic sequence number to index into the list head
+    tailPage uint64
+    tailSeq  uint64
+    // in-memory states
+    maxSeq uint64 // saved `tailSeq` to prevent consuming newly added items
+}
+headSeq, tailSeq are indexes into the head and tail nodes, except that they are monotonically increasing. So the wrapped-around index is:
+
+func seq2idx(seq uint64) int {
+    return int(seq % FREE_LIST_CAP)
+}
+We make them monotonically increasing so that they become a unique identifier of the list position; to prevent the list head from overrunning the list tail, simply compare the 2 sequence numbers.
+
+During an update, the list is both added to and removed from, and when we remove from the head, we cannot remove what we just added to the tail. So we need to …
+
+At the beginning of the update, save the original tailSeq to maxSeq.
+During the update, headSeq cannot overrun maxSeq.
+At the beginning of the next update, maxSeq is advanced to tailSeq.
+…
+// make the newly added items available for consumption
+func (fl *FreeList) SetMaxSeq() {
+    fl.maxSeq = fl.tailSeq
+}
+Consuming from the free list
+Removing an item from the head node is simply advancing headSeq. And when the head node becomes empty, move to the next node.
+
+// remove 1 item from the head node, and remove the head node if empty.
+func flPop(fl *FreeList) (ptr uint64, head uint64) {
+    if fl.headSeq == fl.maxSeq {
+        return 0, 0 // cannot advance
+    }
+    node := LNode(fl.get(fl.headPage))
+    ptr = node.getPtr(seq2idx(fl.headSeq)) // item
+    fl.headSeq++
+    // move to the next one if the head node is empty
+    if seq2idx(fl.headSeq) == 0 {
+        head, fl.headPage = fl.headPage, node.getNext()
+        assert(fl.headPage != 0)
+    }
+    return
+}
+The free list self-manages; the removed head node is fed back to itself.
+
+// get 1 item from the list head. return 0 on failure.
+func (fl *FreeList) PopHead() uint64 {
+    ptr, head := flPop(fl)
+    if head != 0 { // the empty head node is recycled
+        fl.PushTail(head)
+    }
+    return ptr
+}
+What if the last node is removed? A linked list with 0 nodes implies nasty special cases. In practice, it’s easier to design the linked list to have at least 1 node than to deal with special cases. That’s why we assert(fl.headPage != 0).
+
+Pushing into the free list
+Appending an item to the tail node is simply advancing tailSeq. And when the tail node is full, we immediately add a new empty tail node to ensure that there is at least 1 node in case the previous tail node is removed as a head node.
+
+func (fl *FreeList) PushTail(ptr uint64) {
+    // add it to the tail node
+    LNode(fl.set(fl.tailPage)).setPtr(seq2idx(fl.tailSeq), ptr)
+    fl.tailSeq++
+    // add a new tail node if it's full (the list is never empty)
+    if seq2idx(fl.tailSeq) == 0 {
+        // try to reuse from the list head
+        next, head := flPop(fl) // may remove the head node
+        if next == 0 {
+            // or allocate a new node by appending
+            next = fl.new(make([]byte, BTREE_PAGE_SIZE))
+        }
+        // link to the new tail node
+        LNode(fl.set(fl.tailPage)).setNext(next)
+        fl.tailPage = next
+        // also add the head node if it's removed
+        if head != 0 {
+            LNode(fl.set(fl.tailPage)).setPtr(0, head)
+            fl.tailSeq++
+        }
+    }
+}
+Again, the free list is self-managing: it will try to get a node from itself for the new tail node before resorting to appending.
+
+7.4 KV with a free list
+Page management
+Now that pages can be reused, reused pages are overwritten in-place, so a map is used to capture pending updates.
+
+type KV struct {
+    // ...
+    page struct {
+        flushed uint64            // database size in number of pages
+        nappend uint64            // number of pages to be appended
+        updates map[uint64][]byte // pending updates, including appended pages
+    }
+}
+BTree.new is now KV.pageAlloc, it uses the free list before resorting to appending.
+
+// `BTree.new`, allocate a new page.
+func (db *KV) pageAlloc(node []byte) uint64 {
+    if ptr := db.free.PopHead(); ptr != 0 { // try the free list
+        db.page.updates[ptr] = node
+        return ptr
+    }
+    return db.pageAppend(node) // append
+}
+KV.pageWrite returns a writable page copy to capture in-place updates.
+
+// `FreeList.set`, update an existing page.
+func (db *KV) pageWrite(ptr uint64) []byte {
+    if node, ok := db.page.updates[ptr]; ok {
+        return node // pending update
+    }
+    node := make([]byte, BTREE_PAGE_SIZE)
+    copy(node, db.pageReadFile(ptr)) // initialized from the file
+    db.page.updates[ptr] = node
+    return node
+}
+Another change is that we may read a page again after it has been updated, so KV.pageRead should consult the pending updates map first.
+
+// `BTree.get`, read a page.
+func (db *KV) pageRead(ptr uint64) []byte {
+    if node, ok := db.page.updates[ptr]; ok {
+        return node // pending update
+    }
+    return db.pageReadFile(ptr)
+}
+func (db *KV) pageReadFile(ptr uint64) []byte {
+    // same as `KV.pageRead` in the last chapter ...
+}
+Update the meta page
+The meta page now includes free list pointers (head and tail) that are updated atomically along with the tree root.
+
+| sig | root_ptr | page_used | head_page | head_seq | tail_page | tail_seq |
+| 16B |    8B    |     8B    |     8B    |    8B    |     8B    |    8B    |
+Remember that the free list always contains at least 1 node, we’ll assign an empty node to it when initializing an empty DB.
+
+func readRoot(db *KV, fileSize int64) error {
+    if fileSize == 0 { // empty file
+        // reserve 2 pages: the meta page and a free list node
+        db.page.flushed = 2
+        // add an initial node to the free list so it's never empty
+        db.free.headPage = 1 // the 2nd page
+        db.free.tailPage = 1
+        return nil // the meta page will be written in the 1st update
+    }
+    // ...
+}
+Since headSeq is blocked by maxSeq, maxSeq is updated to tailSeq between updates to allow reuse of pages from the last version.
+
+func updateFile(db *KV) error {
+    // ...
+    // prepare the free list for the next update
+    db.free.SetMaxSeq()
+    return nil
+}
+We still assume sequential access in this chapter. When we add concurrency later, headSeq will be blocked by the oldest reader instead.
+
+7.5 Conclusion of the KV store
+What we have done:
+
+File layout for a copy-on-write B+tree.
+Durability and atomicity with fsync.
+Managing disk pages with a free list.
+That’s enough for a KV store with get, set, del. But there is more in part II:
+
+Relational DB on KV store.
+Concurrent transactions.
